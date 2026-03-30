@@ -3,6 +3,7 @@ import json
 import os
 
 import dotenv
+import pandas as pd
 import streamlit as st
 from openai import OpenAI
 
@@ -12,17 +13,17 @@ You are an industrial OCR extractor for handwritten chalk markings on steel bloo
 
 Task: Extract exactly 2 fields:
 - bloom_id: a 7-digit string
-- grade_code: a 5-character string in the form N N N L L (first 3 are digits, last 2 are capital letters)
+- grade_code: It can be either: 1. a 5-character string in the form N N N L L (first 3 are digits, last 2 are capital letters)
+or, 2. a 4 digit number (e.g., 2830)
+3. CLASS and single number N (e.g., CLASS 4)
 
 Rules / constraints:
 1) bloom_id format: YYMMXXX (7 digits).
 - YY is either 25 or 26 only.
 - MM is 01-12 only.
 - XXX is any 3 digits (000-999).
-2) Grade code format: DDDLL (e.g., 500DA). No spaces.
-3) Disambiguation:
-- You often confuse 2 as 1 or 3: apply extra caution and prefer 2 when ambiguous.
-4) Return ONLY valid JSON (no extra keys, no explanation):
+2) Grade code format: DDDLL (e.g., 500DA). 
+3) Return ONLY valid JSON (no extra keys, no explanation):
 {
   "bloom_id": "YYMMXXX",
   "grade_code": "DDDLL",
@@ -32,12 +33,19 @@ If uncertain, output your best guess that still satisfies all constraints.
 """.strip()
 
 OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY"
-OPENROUTER_MODEL_ENV = "OPENROUTER_MODEL"
-DEFAULT_MODEL = "google/gemini-3-flash-preview"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 
 dotenv.load_dotenv()
+
+
+MODEL_ALIASES = {
+    "Model 1": os.getenv("MODEL_1_NAME", "google/gemini-3-flash-preview"),
+    "Model 2": os.getenv("MODEL_2_NAME", "anthropic/claude-sonnet-4.5"),
+    "Model 3": os.getenv("MODEL_3_NAME", "openai/gpt-5.4"),
+}
+MAX_PMS_ROWS = 150
+MAX_PMS_COLUMNS = 12
 
 
 def build_openai_compatible_client(api_key: str, base_url: str | None) -> OpenAI:
@@ -45,6 +53,18 @@ def build_openai_compatible_client(api_key: str, base_url: str | None) -> OpenAI
     if base_url:
         client_kwargs["base_url"] = base_url
     return OpenAI(**client_kwargs)
+
+
+def build_prompt(pms_reference: str | None) -> str:
+    if not pms_reference:
+        return PROMPT
+
+    return (
+        f"{PROMPT}\n\n"
+        "Reference PMS sheet data is provided below. Use it only to resolve ambiguity. "
+        "If the image is unclear, prefer the closest valid slab entry from the PMS data when it is consistent with the visible marking.\n\n"
+        f"PMS reference rows:\n{pms_reference}"
+    )
 
 
 def extract_openai_text(response) -> str:
@@ -64,6 +84,7 @@ def extract_openai_text(response) -> str:
 def run_openai_compatible_ocr(
     api_key: str,
     model: str,
+    prompt_text: str,
     base64_image: str,
     mime_type: str,
     base_url: str | None,
@@ -75,7 +96,7 @@ def run_openai_compatible_ocr(
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": PROMPT},
+                    {"type": "text", "text": prompt_text},
                     {
                         "type": "image_url",
                         "image_url": {
@@ -131,15 +152,50 @@ def normalize_result(parsed: dict) -> dict:
     }
 
 
+def load_pms_reference(uploaded_pms_file) -> str | None:
+    if uploaded_pms_file is None:
+        return None
+
+    extension = os.path.splitext(uploaded_pms_file.name)[1].lower()
+    if extension == ".csv":
+        dataframe = pd.read_csv(uploaded_pms_file, dtype=str).fillna("")
+    elif extension in {".xlsx", ".xls"}:
+        dataframe = pd.read_excel(uploaded_pms_file, dtype=str).fillna("")
+    else:
+        raise ValueError("Unsupported PMS file type.")
+
+    visible_columns = [column for column in dataframe.columns if not str(column).startswith("Unnamed")]
+    trimmed = dataframe[visible_columns].head(MAX_PMS_ROWS)
+
+    if len(trimmed.columns) > MAX_PMS_COLUMNS:
+        trimmed = trimmed.iloc[:, :MAX_PMS_COLUMNS]
+
+    row_texts = []
+    for _, row in trimmed.iterrows():
+        parts = []
+        for column, value in row.items():
+            cleaned_value = str(value).strip()
+            if cleaned_value:
+                parts.append(f"{column}: {cleaned_value}")
+        if parts:
+            row_texts.append(" | ".join(parts))
+
+    return "\n".join(row_texts) or None
+
+
 st.title("Bloom ID Extraction")
 st.caption("Upload an image to extract the bloom ID and grade code.")
 
 api_key = os.getenv(OPENROUTER_API_KEY_ENV, "")
-default_model = os.getenv(OPENROUTER_MODEL_ENV, DEFAULT_MODEL)
 
 with st.sidebar:
     st.header("Settings")
-    model_name = st.text_input("OpenRouter model", value=default_model)
+    selected_model_label = st.selectbox("Model", list(MODEL_ALIASES.keys()))
+    uploaded_pms_file = st.file_uploader(
+        "PMS sheet (optional)",
+        type=["csv", "xlsx", "xls"],
+        help="Upload the production management schedule sheet to help resolve ambiguous readings.",
+    )
 
 uploaded_file = st.file_uploader("Upload bloom image", type=["jpg", "jpeg", "png"])
 
@@ -152,9 +208,12 @@ if uploaded_file and api_key:
     base64_image = base64.b64encode(uploaded_file.getvalue()).decode("utf-8")
 
     try:
+        pms_reference = load_pms_reference(uploaded_pms_file)
+        prompt_text = build_prompt(pms_reference)
         output_text = run_openai_compatible_ocr(
             api_key=api_key,
-            model=model_name,
+            model=MODEL_ALIASES[selected_model_label],
+            prompt_text=prompt_text,
             base64_image=base64_image,
             mime_type=mime_type,
             base_url=OPENROUTER_BASE_URL,
@@ -167,5 +226,5 @@ if uploaded_file and api_key:
         except json.JSONDecodeError:
             st.warning("The response could not be parsed. Please try again with a clearer image.")
 
-    except Exception as exc:
+    except Exception:
         st.error("The extraction request could not be completed. Please try again.")
